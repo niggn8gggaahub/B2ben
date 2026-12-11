@@ -1,0 +1,308 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Settings
+local LOCK_RANGE = 25 -- Studs for soft lock-on
+local JUMP_BOOST = 45 -- Upward jump velocity for Android
+local START_SPEED = 14 -- Gentle initial speed
+local MAX_SPEED = 44 -- Smooth top speed
+local ACCEL_RATE = 13 -- Gradual acceleration per second
+local DURATION = 3 -- Lasts 3 seconds or until hitting any surface/player
+local COOLDOWN = 1.5
+
+local canDropkick = true
+local activeButton = nil
+local defaultColor = Color3.fromRGB(20, 20, 25)
+
+-- 1. Find closest player or dummy within 25 studs
+local function getClosestTarget(rootPart)
+	local closestPart = nil
+	local shortestDist = LOCK_RANGE
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Humanoid") and obj.Health > 0 then
+			local model = obj.Parent
+			if model and model ~= player.Character then
+				local targetPart = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model:FindFirstChild("HumanoidRootPart")
+				if targetPart then
+					local dist = (rootPart.Position - targetPart.Position).Magnitude
+					if dist <= shortestDist then
+						shortestDist = dist
+						closestPart = targetPart
+					end
+				end
+			end
+		end
+	end
+
+	return closestPart
+end
+
+-- 2. Find Hip Motor6Ds (Supports both R6 and R15)
+local function getHipMotors(char)
+	local motors = {}
+	for _, obj in ipairs(char:GetDescendants()) do
+		if obj:IsA("Motor6D") then
+			if obj.Name == "Left Hip" or obj.Name == "Right Hip" or obj.Name == "LeftHip" or obj.Name == "RightHip" then
+				motors[obj.Name] = obj
+			end
+		end
+	end
+	return motors
+end
+
+-- 3. Android Dropkick Execution
+local function performDropkick(buttonTouchInput)
+	local char = player.Character
+	if not char or not canDropkick then return end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 then return end
+
+	canDropkick = false
+	if activeButton then
+		activeButton.BackgroundColor3 = Color3.fromRGB(95, 95, 100)
+	end
+
+	-- Step A: Auto-jump lift so feet clear the ground cleanly on Android
+	humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+	root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, JUMP_BOOST, root.AssemblyLinearVelocity.Z)
+	task.wait(0.18)
+
+	if not root or not humanoid or humanoid.Health <= 0 then
+		canDropkick = true
+		if activeButton then activeButton.BackgroundColor3 = defaultColor end
+		return
+	end
+
+	local hipMotors = getHipMotors(char)
+	local touchConns = {}
+	local hitSomething = false
+	local elapsed = 0
+
+	-- Cancel immediately upon hitting ANY solid surface (walls, floors, obstacles) or player
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if part.Name:find("Leg") or part.Name:find("Foot") then
+				part.CanCollide = true
+			end
+			local conn = part.Touched:Connect(function(hit)
+				if hitSomething or not hit or not hit.Parent or hit:IsDescendantOf(char) then return end
+				if elapsed < 0.15 then return end
+
+				local hitHum = hit.Parent:FindFirstChildOfClass("Humanoid") or (hit.Parent.Parent and hit.Parent.Parent:FindFirstChildOfClass("Humanoid"))
+				if (hitHum and hitHum.Health > 0) or hit.CanCollide then
+					hitSomething = true
+				end
+			end)
+			table.insert(touchConns, conn)
+		end
+	end
+
+	-- Setup physics constraints (Torso stays upright while flying forward without dropping)
+	local att = Instance.new("Attachment")
+	att.Parent = root
+
+	local lv = Instance.new("LinearVelocity")
+	lv.Attachment0 = att
+	lv.MaxForce = 60000
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.Parent = root
+
+	local ao = Instance.new("AlignOrientation")
+	ao.Attachment0 = att
+	ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	ao.MaxTorque = 100000
+	ao.Responsiveness = 35
+	ao.Parent = root
+
+	humanoid.AutoRotate = false
+
+	-- Soft lock-on + Android finger-drag camera break
+	local lockedTarget = getClosestTarget(root)
+	local currentDir = camera.CFrame.LookVector
+	local speed = START_SPEED
+	local legProgress = 0
+	local steppedConn
+
+	-- Break soft lock ONLY when user drags another finger on screen to move camera
+	local camTouchConn = UserInputService.TouchMoved:Connect(function(touchInput, gameProcessed)
+		if touchInput ~= buttonTouchInput and not gameProcessed and touchInput.Delta.Magnitude > 2 then
+			lockedTarget = nil
+		end
+	end)
+
+	steppedConn = RunService.Stepped:Connect(function(_, dt)
+		elapsed += dt
+
+		if not root or not humanoid or humanoid.Health <= 0 or hitSomething or elapsed >= DURATION then
+			steppedConn:Disconnect()
+			camTouchConn:Disconnect()
+			for _, c in ipairs(touchConns) do c:Disconnect() end
+			if lv.Parent then lv:Destroy() end
+			if ao.Parent then ao:Destroy() end
+			if att.Parent then att:Destroy() end
+			for _, motor in pairs(hipMotors) do
+				motor.Transform = CFrame.new()
+			end
+			if humanoid then humanoid.AutoRotate = true end
+			return
+		end
+
+		-- Aim direction: Soft lock target vs Free camera aim
+		local desiredDir = camera.CFrame.LookVector
+		if lockedTarget and lockedTarget.Parent then
+			local targetHum = lockedTarget.Parent:FindFirstChildOfClass("Humanoid")
+			if targetHum and targetHum.Health > 0 then
+				desiredDir = (lockedTarget.Position - root.Position).Unit
+			else
+				lockedTarget = nil
+			end
+		end
+
+		-- Smoothly steer and gradually accelerate without dropping
+		currentDir = currentDir:Lerp(desiredDir, math.min(1, dt * 7)).Unit
+		speed = math.min(MAX_SPEED, speed + (ACCEL_RATE * dt))
+		lv.VectorVelocity = currentDir * speed
+
+		-- Keep torso UPRIGHT facing travel direction
+		local flatDir = Vector3.new(currentDir.X, 0, currentDir.Z)
+		if flatDir.Magnitude > 0.01 then
+			ao.CFrame = CFrame.lookAt(root.Position, root.Position + flatDir)
+		end
+
+		-- Move ONLY the legs/feet forward toward the aim angle
+		legProgress = math.min(1, legProgress + (dt * 8))
+		local pitchOffset = math.asin(math.clamp(currentDir.Y, -0.75, 0.75))
+		local legAngle = (math.rad(85) + pitchOffset) * legProgress
+
+		if hipMotors["LeftHip"] then
+			hipMotors["LeftHip"].Transform = CFrame.Angles(legAngle, 0, math.rad(-6) * legProgress)
+		end
+		if hipMotors["RightHip"] then
+			hipMotors["RightHip"].Transform = CFrame.Angles(legAngle, 0, math.rad(6) * legProgress)
+		end
+		if hipMotors["Left Hip"] then
+			hipMotors["Left Hip"].Transform = CFrame.Angles(0, 0, -legAngle)
+		end
+		if hipMotors["Right Hip"] then
+			hipMotors["Right Hip"].Transform = CFrame.Angles(0, 0, legAngle)
+		end
+	end)
+
+	while steppedConn and steppedConn.Connected do
+		task.wait(0.05)
+	end
+
+	task.wait(COOLDOWN)
+	canDropkick = true
+	if activeButton then
+		activeButton.BackgroundColor3 = defaultColor
+	end
+end
+
+-- 4. Find the "LR" button safely on Android
+local function findLRButton()
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= "TouchGui" and gui.Name ~= "AndroidDropkickUI" then
+			for _, obj in ipairs(gui:GetDescendants()) do
+				if obj:IsA("GuiButton") and obj.Visible then
+					local nameUpper = obj.Name:upper()
+					local textUpper = obj:IsA("TextButton") and obj.Text:upper() or ""
+					local childLabel = obj:FindFirstChildOfClass("TextLabel")
+					local childTextUpper = childLabel and childLabel.Text:upper() or ""
+
+					if nameUpper == "LR" or nameUpper:find("LR") or textUpper == "LR" or childTextUpper == "LR" then
+						-- Only accept if it has actually rendered on the right side of the screen
+						if obj.AbsolutePosition.X > 100 and obj.AbsolutePosition.Y > 50 and obj.AbsoluteSize.X > 20 then
+							return obj
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- 5. Create Guaranteed-Visible Dropkick Button
+local function setupDropkickButton()
+	local oldGui = playerGui:FindFirstChild("AndroidDropkickUI")
+	if oldGui then oldGui:Destroy() end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "AndroidDropkickUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.DisplayOrder = 50
+	screenGui.IgnoreGuiInset = true
+	screenGui.Parent = playerGui
+
+	local lrBtn = findLRButton()
+
+	local button = Instance.new("TextButton")
+	button.Name = "DropkickButton"
+	button.Visible = true
+	button.Active = true
+	button.Selectable = false
+	button.ZIndex = 10
+	button.Text = "Dropkick"
+	button.TextColor3 = Color3.fromRGB(255, 255, 255)
+	button.Font = Enum.Font.GothamBold
+	button.TextScaled = true
+	button.Parent = screenGui
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 4)
+	padding.PaddingRight = UDim.new(0, 4)
+	padding.Parent = button
+
+	if lrBtn then
+		local lrPos = lrBtn.AbsolutePosition
+		local lrSize = lrBtn.AbsoluteSize
+
+		button.Size = UDim2.fromOffset(lrSize.X, lrSize.Y)
+		button.Position = UDim2.fromOffset(lrPos.X - lrSize.X - 10, lrPos.Y)
+		button.BackgroundColor3 = lrBtn.BackgroundColor3
+		button.BackgroundTransparency = lrBtn.BackgroundTransparency
+
+		local lrCorner = lrBtn:FindFirstChildOfClass("UICorner")
+		if lrCorner then
+			lrCorner:Clone().Parent = button
+		else
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(0, 12)
+			c.Parent = button
+		end
+
+		local lrStroke = lrBtn:FindFirstChildOfClass("UIStroke")
+		if lrStroke then
+			lrStroke:Clone().Parent = button
+		end
+	else
+		button.AnchorPoint = Vector2.new(1, 1)
+		button.Size = UDim2.new(0, 58, 0, 58)
+		button.Position = UDim2.new(1, -155, 1, -125)
+		button.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+		button.BackgroundTransparency = 0.25
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 12)
+		corner.Parent = button
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(255, 255, 255)
+		stroke.Thickness = 1.5
+		stroke.Transparency = 0.45
+		stroke.Parent = button
+	end
+
+	activeButton = button
+	defaultColor = button.BackgroundColor3
+
+	button.InputBegan:Connect(function(input)
